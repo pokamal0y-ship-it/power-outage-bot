@@ -1,0 +1,14 @@
+services:
+  power-outage-bot:
+    build: .
+    container_name: power-outage-bot
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Europe/Kyiv
