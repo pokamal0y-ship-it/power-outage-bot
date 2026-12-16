@@ -10,6 +10,7 @@ from models import (
     DailySchedule,
     DataSourceType,
     EmergencyAlert,
+    EmergencyReasonCategory,
     OutageInterval,
     ScheduleType,
     UserRecord,
@@ -263,6 +264,12 @@ def format_emergency_alert_message(alert: EmergencyAlert) -> str:
             "✅ <b>Скасування аварійних / екстрених відключень</b>",
             f"\n<b>Статус:</b> {escape(alert.reason_label)}",
         ]
+    elif alert.scope == "address" and alert.reason_category == EmergencyReasonCategory.PLANNED_REPAIR:
+        lines = [
+            "🛠 <b>Планові / ремонтні роботи за вашою адресою</b>",
+            f"🏠 Адреса: <code>{escape(alert.address_label)}</code>",
+            f"\n<b>Причина:</b> {escape(alert.reason_label)}",
+        ]
     elif alert.scope == "address":
         lines = [
             "🚨 <b>Аварійне відключення за вашою адресою!</b>",
@@ -323,8 +330,13 @@ def format_current_status_message(
             if acc.estimated_restore_at
             else ""
         )
+        banner_title = (
+            "🛠 <b>За вашою адресою тривають планові / ремонтні роботи!</b>"
+            if acc.reason_category == EmergencyReasonCategory.PLANNED_REPAIR
+            else "🚨 <b>За вашою адресою зафіксовано аварійне відключення!</b>"
+        )
         emergency_banner_lines.append(
-            "🚨 <b>За вашою адресою зафіксовано аварійне відключення!</b>\n"
+            f"{banner_title}\n"
             f"Причина: {escape(acc.reason_label)}{restore_note}\n"
             f"<i>{escape(acc.details)}</i>\n"
         )

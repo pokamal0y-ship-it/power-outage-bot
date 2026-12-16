@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime, timedelta
-from typing import Sequence
+from typing import Any, Sequence
 
 import httpx
 from loguru import logger
@@ -137,8 +138,14 @@ REPAIR_KEYWORDS = (
     "ремонтн",
     "ремонт",
     "технічні роботи",
+    "технічне обслуговування",
+    "техничне обслуговування",
     "невідкладні роботи",
     "планові роботи",
+    "усунення дефект",
+    "розчищення траси",
+    "для безпеки робіт",
+    "обслуговування ктп",
 )
 
 REASON_LABELS: dict[EmergencyReasonCategory, str] = {
@@ -205,6 +212,52 @@ def _building_matches(target_building: str, building_names_field: str) -> bool:
         if token.strip()
     ]
     return target in tokens
+
+
+def _is_scheduled_gpv_accident(item: dict[str, Any]) -> bool:
+    """Return True if a pw_accidents row is a regular scheduled hourly outage (ГПВ), not an emergency.
+
+    In LOE's API (poweron.loe.lviv.ua):
+      switchSubReason == 1 -> Графік аварійних відключень (ГАВ)
+      switchSubReason == 2 -> Графік погодинних відключень (ГПВ)
+      switchSubReason == 3 -> Спеціальний графік аварійних відключень (СГАВ)
+    """
+    if item.get("switchSubReason") == 2:
+        return True
+    koment_lower = str(item.get("koment") or "").strip().lower()
+    if "гпв" in koment_lower and not any(
+        kw in koment_lower for kw in ("гав", "сгав", "аварійн", "екстрені", "екстрене")
+    ):
+        return True
+    return False
+
+
+def _build_accident_alert_id(
+    *,
+    city_id: int,
+    street_id: int,
+    building_name: str,
+    started_at: str,
+    reason_category: EmergencyReasonCategory,
+    koment: str,
+    fallback_date: str,
+) -> str:
+    """Build a deterministic alert_id independent of LOE's rotating auto-increment row id."""
+    norm_building = building_name.strip().lower().replace(" ", "")
+    norm_koment = " ".join(koment.strip().lower().split())
+    started_key = started_at or fallback_date
+    fingerprint_src = "|".join(
+        [
+            str(city_id),
+            str(street_id),
+            norm_building,
+            started_key,
+            reason_category.value,
+            norm_koment,
+        ]
+    )
+    digest = hashlib.sha256(fingerprint_src.encode("utf-8")).hexdigest()[:20]
+    return f"loe_acc:{digest}"
 
 
 class TelegramEmergencyDetector:
@@ -345,26 +398,63 @@ class LoeAccidentsClient:
         else:
             members = []
         alerts: list[EmergencyAlert] = []
+        seen_alert_ids: set[str] = set()
+        fallback_date = now.strftime("%d.%m.%Y")
         for item in members:
+            if _is_scheduled_gpv_accident(item):
+                continue
+
             building_names = str(item.get("buildingNames") or "")
             if building_name and building_names and not _building_matches(building_name, building_names):
                 continue
 
-            accident_id = item.get("id")
             koment = str(item.get("koment") or "").strip()
-            reason_cat, reason_label = classify_emergency_reason(koment or "інцидент")
-            details = f"Коментар оператора: {koment}" if koment else "Зафіксовано аварійне знеструмлення за вашою адресою."
+            switch_sub_reason = item.get("switchSubReason")
+            type_off = item.get("typeOff")
+
+            if switch_sub_reason in (1, 3):
+                reason_cat = EmergencyReasonCategory.GRID_EMERGENCY
+                reason_label = REASON_LABELS[reason_cat]
+                default_details = (
+                    "Застосовано спеціальний графік аварійних відключень (СГАВ)."
+                    if switch_sub_reason == 3
+                    else "Застосовано графік аварійних відключень (ГАВ)."
+                )
+            elif type_off == 0:
+                reason_cat, reason_label = classify_emergency_reason(koment)
+                if reason_cat == EmergencyReasonCategory.UNKNOWN:
+                    reason_cat = EmergencyReasonCategory.PLANNED_REPAIR
+                    reason_label = REASON_LABELS[reason_cat]
+                default_details = "Зафіксовано планові / ремонтні роботи за вашою адресою."
+            else:
+                reason_cat, reason_label = classify_emergency_reason(koment or "інцидент")
+                default_details = "Зафіксовано аварійне знеструмлення за вашою адресою."
+
+            details = f"Коментар оператора: {koment}" if koment else default_details
+            started_at = _format_iso_local(item.get("dateEvent"))
+            alert_id = _build_accident_alert_id(
+                city_id=city_id,
+                street_id=street_id,
+                building_name=building_name,
+                started_at=started_at,
+                reason_category=reason_cat,
+                koment=koment,
+                fallback_date=fallback_date,
+            )
+            if alert_id in seen_alert_ids:
+                continue
+            seen_alert_ids.add(alert_id)
 
             alerts.append(
                 EmergencyAlert(
-                    alert_id=f"loe_acc:{accident_id}",
+                    alert_id=alert_id,
                     scope="address",
                     is_cancelled=False,
                     reason_category=reason_cat,
                     reason_label=reason_label,
                     details=details,
                     source_name="poweron.loe.lviv.ua (Аварійні відключення)",
-                    started_at=_format_iso_local(item.get("dateEvent")),
+                    started_at=started_at,
                     estimated_restore_at=_format_iso_local(item.get("datePlanIn")),
                     address_label=address_label,
                     detected_at=now,

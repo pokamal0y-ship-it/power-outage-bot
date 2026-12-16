@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 
@@ -71,10 +71,15 @@ class NotificationService:
         bot: Bot,
         repo: DatabaseRepository,
         admin_ids: list[int],
+        *,
+        address_emergency_cooldown_minutes: int = 60,
+        regional_emergency_cooldown_minutes: int = 30,
     ) -> None:
         self.bot = bot
         self.repo = repo
         self.admin_ids = admin_ids
+        self.address_emergency_cooldown = timedelta(minutes=address_emergency_cooldown_minutes)
+        self.regional_emergency_cooldown = timedelta(minutes=regional_emergency_cooldown_minutes)
 
     async def notify_admins(self, text: str, *, reply_markup: InlineKeyboardMarkup | None = None) -> None:
         """Send an alert or management card to all configured administrators."""
@@ -336,17 +341,59 @@ class NotificationService:
             logger.warning("Failed to send power-on notification to {}: {}", user.user_id, exc)
             return False
 
+    @staticmethod
+    def _emergency_cooldown_key(user_id: int, alert: EmergencyAlert) -> str:
+        if alert.scope == "address":
+            addr_digest = hashlib.sha256(
+                " ".join(alert.address_label.strip().lower().split()).encode("utf-8")
+            ).hexdigest()[:12]
+            return f"emg_cd:address:{user_id}:{addr_digest}"
+        bucket = "cancel" if alert.is_cancelled else "active"
+        return f"emg_cd:regional:{bucket}:{user_id}"
+
+    @staticmethod
+    def _normalize_dt(dt: datetime) -> datetime:
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc)
+        return dt
+
+    async def _is_in_emergency_cooldown(
+        self,
+        cooldown_key: str,
+        now: datetime,
+        cooldown: timedelta,
+    ) -> bool:
+        if cooldown <= timedelta(0):
+            return False
+        raw = await self.repo.get_state(cooldown_key)
+        if not raw:
+            return False
+        try:
+            last_sent = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        now_norm = self._normalize_dt(now)
+        last_norm = self._normalize_dt(last_sent)
+        if (now_norm.tzinfo is None) != (last_norm.tzinfo is None):
+            now_norm = now_norm.replace(tzinfo=None)
+            last_norm = last_norm.replace(tzinfo=None)
+        elapsed = now_norm - last_norm
+        return timedelta(0) <= elapsed < cooldown
+
     async def send_emergency_alert(
         self,
         user: UserRecord,
         alert: EmergencyAlert,
         now: datetime,
     ) -> bool:
-        """Deliver an instant emergency/unplanned outage alert with deduplication."""
+        """Deliver an instant emergency/unplanned outage alert with deduplication and anti-flood cooldown."""
         is_critical = (
             not alert.is_cancelled
             and (
-                alert.scope == "address"
+                (
+                    alert.scope == "address"
+                    and alert.reason_category != EmergencyReasonCategory.PLANNED_REPAIR
+                )
                 or alert.reason_category
                 in (
                     EmergencyReasonCategory.MASS_ATTACK,
@@ -361,10 +408,28 @@ class NotificationService:
         if await self.repo.was_notification_sent(event_key, user.user_id):
             return False
 
+        cooldown = (
+            self.address_emergency_cooldown
+            if alert.scope == "address"
+            else self.regional_emergency_cooldown
+        )
+        cooldown_key = self._emergency_cooldown_key(user.user_id, alert)
+        if await self._is_in_emergency_cooldown(cooldown_key, now, cooldown):
+            logger.debug(
+                "Skipping emergency alert {} for user {} (cooldown active: {})",
+                alert.alert_id,
+                user.user_id,
+                cooldown_key,
+            )
+            return False
+
         text = format_emergency_alert_message(alert)
         try:
             await self.bot.send_message(chat_id=user.user_id, text=text, parse_mode="HTML")
             await self.repo.record_notification_sent(event_key, user.user_id)
+            await self.repo.set_state(cooldown_key, self._normalize_dt(now).isoformat())
+            if alert.scope == "regional" and alert.is_cancelled:
+                await self.repo.set_state(f"emg_cd:regional:active:{user.user_id}", "")
             return True
         except TelegramAPIError as exc:
             logger.warning("Failed to send emergency alert to user {}: {}", user.user_id, exc)
